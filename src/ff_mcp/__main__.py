@@ -232,7 +232,10 @@ async def serve_native() -> None:
     stopping = asyncio.Event()
 
     mcp = create_mcp(bridge)
-    app = LocalOriginMiddleware(mcp.streamable_http_app())
+    # Keep legacy sessions alive through idle periods, as in MCP SDK 1.x.
+    app = LocalOriginMiddleware(
+        mcp.streamable_http_app(json_response=True, session_idle_timeout=None)
+    )
     uvicorn_config = uvicorn.Config(
         app,
         host="127.0.0.1",

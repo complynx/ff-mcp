@@ -11,7 +11,7 @@ requires-python = ">=3.14,<3.15"
 license = { file = "LICENSE" }
 authors = [{ name = "ff-mcp contributors" }]
 dependencies = [
-  "mcp>=1.29,<2",
+  "mcp>=2.3,<3",
   "uvicorn>=0.35,<1",
 ]
 classifiers = [
@@ -21,9 +21,10 @@ classifiers = [
 
 [dependency-groups]
 dev = [
+  "httpx2>=2,<3",
   "pytest>=9,<10",
   "pytest-asyncio>=1,<2",
-  "ruff>=0.16.3,<0.17",
+  "ruff>=0.17.6,<0.18",
   "selenium>=4.32,<5",
 ]
 

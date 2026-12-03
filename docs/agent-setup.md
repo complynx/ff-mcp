@@ -88,7 +88,7 @@ access. User approves.
 Host listens on `127.0.0.1` only. The endpoint exists while the extension's native connection is
 active; closing the toolbar popup does not stop it.
 
-Run `ff-mcp connection` to get the local URL. No token is needed.
+Run `ff-mcp connection` to get the local URL. No setup token is needed.
 
 ## 5. Configure client
 
@@ -133,7 +133,9 @@ Use this Streamable HTTP endpoint:
 }
 ```
 
-No shared token or connection approval is needed. Keep the MCP session header returned by initialization.
+Stateful clients keep the MCP session header returned by initialization. Sessionless clients
+pass the private `access_context` from `browser_request_access` to subsequent browser tools.
+No shared token or connection approval is needed.
 
 ## 6. Verify
 
