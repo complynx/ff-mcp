@@ -13,6 +13,8 @@ from mcp.server.fastmcp import Context, FastMCP, Image
 from mcp.server.fastmcp.server import Settings
 from mcp.types import ToolAnnotations
 
+from .bridge import BridgeError
+
 if TYPE_CHECKING:
     from mcp.server.session import ServerSession
 
@@ -20,6 +22,16 @@ if TYPE_CHECKING:
 
 
 _SESSION_IDS: WeakKeyDictionary[ServerSession, str] = WeakKeyDictionary()
+_NEW_ADDON_METHODS = frozenset(
+    {
+        "grants.status",
+        "page.actionsThenWait",
+        "page.navigateThenWait",
+        "page.replaceText",
+        "page.scopedSnapshot",
+        "page.scopedWait",
+    }
+)
 
 
 class ClickAction(TypedDict):
@@ -59,6 +71,11 @@ class WaitCondition(TypedDict, total=False):
     url: str
 
 
+def _scope(scope: str | None) -> dict[str, str]:
+    # Send the snapshot scope only when the caller sets it.
+    return {} if scope is None else {"scope": scope}
+
+
 def _client_id(ctx: Context) -> str:
     # Bind grants to the server session, never client-supplied metadata.
     session = ctx.session
@@ -93,6 +110,9 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
             "Use tab_session lifetime to retain approval through navigation. "
             "Snapshots return @ref selectors; use browser_actions to batch known actions. "
             "Use browser_wait or browser_snapshot(wait_for=...) for asynchronous UI changes. "
+            "browser_actions and browser_navigate accept wait_for and scope to act, wait and "
+            "snapshot in one call; scope limits a snapshot to one element. "
+            "Use browser_access_status to check a pending access request. "
             "Inspect results before choosing subsequent actions."
         ),
         json_response=True,
@@ -100,11 +120,26 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
     )
 
     # MCP tool payloads are intentionally dynamic JSON values at this boundary.
+    # The host and the add-on update independently. Newer options use bridge methods that an
+    # older add-on does not know, so it rejects them before it reads or changes a page.
     async def call(ctx: Context, method: str, params: dict[str, Any]) -> Any:  # ruff: ignore[any-type]
-        return await bridge.request(method, params, _client_id(ctx))
+        try:
+            return await bridge.request(method, params, _client_id(ctx))
+        except BridgeError as error:
+            if method not in _NEW_ADDON_METHODS or str(error) != f"Unknown bridge method: {method}":
+                raise
+            message = (
+                "The installed ff-mcp Firefox add-on is older than this host and does not support "
+                "this call. No page operation was done. Update the add-on, or use the tool "
+                "without its newer options."
+            )
+            raise BridgeError(message) from error
 
     @mcp.tool(
-        description="List open Firefox tabs. This reveals metadata, not page content.",
+        description=(
+            "List open Firefox tabs. This reveals metadata, not page content. cookieStoreId "
+            "identifies the container or private store of a tab; incognito marks private tabs."
+        ),
         annotations=ToolAnnotations(
             readOnlyHint=True,
             destructiveHint=False,
@@ -154,6 +189,24 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
         )
 
     @mcp.tool(
+        description=(
+            "Look up one access request of this session by the requestId that "
+            "browser_request_access returned. Status: pending, approved (with lifetime and "
+            "grantId or ruleId), denied, stale (the tab closed or its document changed before "
+            "a decision; request again), or unknown (not a request of this session, or no "
+            "longer recorded). An approved grant can since be used up or revoked."
+        ),
+        annotations=ToolAnnotations(
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
+    async def browser_access_status(request_id: str, ctx: Context) -> dict[str, Any]:
+        return await call(ctx, "grants.status", {"requestId": request_id})
+
+    @mcp.tool(
         description="List active and pending Firefox access grants for this client.",
         annotations=ToolAnnotations(
             readOnlyHint=True,
@@ -184,7 +237,9 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
             "and links. "
             "Optionally wait_for a document, selector state, text substring, or exact URL "
             "before taking it (timeout_ms: 1-20000). "
-            "Returns a timeout object if the condition is not met; does not retry actions."
+            "Returns a timeout object if the condition is not met; does not retry actions. "
+            "scope (CSS selector or @ref) limits the snapshot to one element, such as a dialog "
+            "or menu, and also lists its ARIA widgets such as menu items, options and tabs."
         ),
         annotations=ToolAnnotations(
             readOnlyHint=True,
@@ -202,16 +257,18 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
         compact: bool = True,
         wait_for: WaitCondition | None = None,
         timeout_ms: int = 10_000,
+        scope: str | None = None,
     ) -> dict[str, Any]:
         return await call(
             ctx,
-            "page.snapshot",
+            "page.snapshot" if scope is None else "page.scopedSnapshot",
             {
                 "tabId": tab_id,
                 "includeLinks": include_links,
                 "maxChars": max_chars,
                 "compact": compact,
                 **({"waitFor": wait_for, "timeoutMs": timeout_ms} if wait_for is not None else {}),
+                **_scope(scope),
             },
         )
 
@@ -220,17 +277,30 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
             "Wait up to timeout_ms (1-20000) for an authorized document, then return a snapshot. "
             "Conditions are combined with AND: selector (CSS or @ref), element state (default "
             "visible), text substring, and exact absolute URL. Requires READ. Returns ready or "
-            "timeout status. No page actions are retried. Use tab_session grants across navigation."
+            "timeout status. No page actions are retried. Use tab_session grants across "
+            "navigation. scope (CSS selector or @ref) limits the snapshot to one element; the "
+            "wait then also requires that element."
         ),
         annotations=ToolAnnotations(
             readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True
         ),
     )
     async def browser_wait(
-        tab_id: int, ctx: Context, wait_for: WaitCondition | None = None, timeout_ms: int = 10_000
+        tab_id: int,
+        ctx: Context,
+        wait_for: WaitCondition | None = None,
+        timeout_ms: int = 10_000,
+        scope: str | None = None,
     ) -> dict[str, Any]:
         return await call(
-            ctx, "page.wait", {"tabId": tab_id, "waitFor": wait_for or {}, "timeoutMs": timeout_ms}
+            ctx,
+            "page.wait" if scope is None else "page.scopedWait",
+            {
+                "tabId": tab_id,
+                "waitFor": wait_for or {},
+                "timeoutMs": timeout_ms,
+                **_scope(scope),
+            },
         )
 
     @mcp.tool(
@@ -320,23 +390,74 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
         description=(
             "Run up to 20 known click/type/scroll actions in order on one document, then "
             "return a snapshot. Uses CSS or @ref selectors. Requires READ and INTERACT. "
-            "Stops on the first error and reports completed actions; do not blindly retry."
+            "Stops on the first error and reports completed actions; do not blindly retry. "
+            "With wait_for and/or scope, the actions run once, then the call waits up to "
+            "timeout_ms (1-20000) for the condition and returns one snapshot, limited to scope "
+            "(CSS selector or @ref) when given. `wait.status` is ready, timeout, error (for "
+            "example READ ended) or skipped (an action failed). Completed actions stay done in "
+            "every case and are never repeated; a snapshot is present only when ready."
         ),
         annotations=ToolAnnotations(
             readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True
         ),
     )
-    async def browser_actions(
-        tab_id: int, actions: list[BrowserAction], ctx: Context
+    async def browser_actions(  # ruff: ignore[too-many-arguments] - optional wait and scope
+        tab_id: int,
+        actions: list[BrowserAction],
+        ctx: Context,
+        *,
+        wait_for: WaitCondition | None = None,
+        timeout_ms: int = 10_000,
+        scope: str | None = None,
     ) -> dict[str, Any]:
-        return await call(ctx, "page.actions", {"tabId": tab_id, "actions": actions})
+        if wait_for is None and scope is None:
+            return await call(ctx, "page.actions", {"tabId": tab_id, "actions": actions})
+        return await call(
+            ctx,
+            "page.actionsThenWait",
+            {
+                "tabId": tab_id,
+                "actions": actions,
+                "waitFor": wait_for or {},
+                "timeoutMs": timeout_ms,
+                **_scope(scope),
+            },
+        )
+
+    @mcp.tool(
+        description=(
+            "Replace all text of one contenteditable editor, such as a CodeMirror query "
+            "editor, as one user edit. Requires INTERACT only and returns no page text. "
+            "selector (CSS or @ref) is the editable element or a wrapper with exactly one. "
+            "Focus stays in the editor. status is verified, unchanged (same DOM text as before) "
+            "or inconclusive. An editor can render only visible lines or reformat text. Inspect "
+            "an unverified result before saving or retrying. Use browser_type "
+            "for input and textarea controls."
+        ),
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=True,
+            idempotentHint=False,
+            openWorldHint=True,
+        ),
+    )
+    async def browser_replace_text(
+        tab_id: int, selector: str, text: str, ctx: Context
+    ) -> dict[str, Any]:
+        return await call(
+            ctx, "page.replaceText", {"tabId": tab_id, "selector": selector, "text": text}
+        )
 
     @mcp.tool(
         description=(
             "Navigate once with INTERACT access and wait for the destination content script. "
             "wait_until=none skips waiting. A wait timeout/error does not undo navigation: "
             "inspect the tab instead of retrying the action. This does not wait for all async UI. "
-            "Use browser_snapshot(wait_for=...) or browser_wait for a specific UI condition."
+            "Use browser_snapshot(wait_for=...) or browser_wait for a specific UI condition, or "
+            "pass wait_for and/or scope here: the call then also waits for the condition on the "
+            "destination within timeout_ms and returns one snapshot, limited to scope (CSS "
+            "selector) when given. That mode needs READ that continues after navigation: a "
+            "tab_session grant or a persistent rule."
         ),
         annotations=ToolAnnotations(
             readOnlyHint=False,
@@ -345,23 +466,24 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
             openWorldHint=True,
         ),
     )
-    async def browser_navigate(
+    async def browser_navigate(  # ruff: ignore[too-many-arguments] - optional wait and scope
         tab_id: int,
         url: str,
         ctx: Context,
         *,
         wait_until: Literal["ready", "none"] = "ready",
         timeout_ms: int = 10_000,
+        wait_for: WaitCondition | None = None,
+        scope: str | None = None,
     ) -> dict[str, Any]:
+        params = {"tabId": tab_id, "url": url, "waitUntil": wait_until, "timeoutMs": timeout_ms}
+        if wait_for is None and scope is None:
+            return await call(ctx, "page.navigate", params)
+        if wait_until == "none":
+            message = "wait_for and scope require wait_until=ready"
+            raise ValueError(message)
         return await call(
-            ctx,
-            "page.navigate",
-            {
-                "tabId": tab_id,
-                "url": url,
-                "waitUntil": wait_until,
-                "timeoutMs": timeout_ms,
-            },
+            ctx, "page.navigateThenWait", {**params, "waitFor": wait_for or {}, **_scope(scope)}
         )
 
     @mcp.tool(

@@ -104,6 +104,12 @@ globalThis.browser = {
     onRemoved: { addListener() {} },
     onUpdated: { addListener(listener) { tabUpdatedListener = listener; } },
     async get() { return { id: 1, windowId: 7, url: "https://old.example/", title: "Old" }; },
+    async query() {
+      return [{
+        id: 1, windowId: 7, url: "https://old.example/", title: "Old", active: true, pinned: false,
+        cookieStoreId: "firefox-container-2", incognito: false, favIconUrl: "https://old.example/icon.png",
+      }];
+    },
     async sendMessage(_tabId, message) {
       if (message.type === "document.info") {
         const info = { ...currentInfo };
@@ -166,6 +172,10 @@ async function bridgeRequest(id, method, params, clientId = "test-client") {
     capabilities: ["READ"],
     lifetime: "document",
   });
+  let statusQueries = 0;
+  const requestStatus = async (requestId, clientId) =>
+    (await bridgeRequest(`status-${statusQueries += 1}`, "grants.status", { requestId }, clientId)).result;
+  assert.strictEqual((await requestStatus(readRequest.result.requestId)).status, "pending");
   assert.deepStrictEqual(focusedWindows.at(-1), { windowId: 7, details: { focused: true } });
   assert.deepStrictEqual(openedPopups.at(-1), { windowId: 7 });
   const popupCount = openedPopups.length;
@@ -198,6 +208,23 @@ async function bridgeRequest(id, method, params, clientId = "test-client") {
   });
   assert.deepStrictEqual(readApproved.grants[readApproved.grants.length - 1].capabilities, ["READ"]);
   await runtimeListener({ type: "pending.deny", requestId: scriptRequest.result.requestId });
+  const approvedStatus = await requestStatus(readRequest.result.requestId);
+  assert.strictEqual(approvedStatus.status, "approved");
+  assert.strictEqual(approvedStatus.lifetime, "document");
+  assert.strictEqual(approvedStatus.grantId, readApproved.grants.at(-1).id);
+  assert.deepStrictEqual(approvedStatus.capabilities, ["READ"]);
+  assert.strictEqual((await requestStatus(scriptRequest.result.requestId)).status, "denied");
+  // Another session, and an ID that no session used, learn nothing about the request.
+  assert.deepStrictEqual(
+    await requestStatus(readRequest.result.requestId, "other-client"),
+    { requestId: readRequest.result.requestId, status: "unknown" },
+  );
+  assert.strictEqual((await requestStatus("no-such-request")).status, "unknown");
+  const tabs = await bridgeRequest("tabs-with-container", "tabs.list", {});
+  assert.deepStrictEqual(tabs.result.tabs, [{
+    id: 1, windowId: 7, title: "Old", url: "https://old.example/", active: true, pinned: false,
+    cookieStoreId: "firefox-container-2", incognito: false,
+  }]);
 
   currentInfo = { documentToken: "approval-document", url: "https://new.example/approval", title: "Approval" };
   const staleRequest = await bridgeRequest("request-stale", "grants.request", {
@@ -214,6 +241,14 @@ async function bridgeRequest(id, method, params, clientId = "test-client") {
     }),
     /document or URL changed before access was approved/i,
   );
+  assert.strictEqual((await requestStatus(staleRequest.result.requestId)).status, "stale");
+  const navigatedRequest = await bridgeRequest("request-navigated", "grants.request", {
+    tabId: 1,
+    capabilities: ["INTERACT"],
+    lifetime: "tab_session",
+  });
+  tabUpdatedListener(1, { status: "loading" });
+  assert.strictEqual((await requestStatus(navigatedRequest.result.requestId)).status, "stale");
 
   currentInfo = { documentToken: "double-document", url: "https://new.example/double", title: "Double" };
   const doubleRequest = await bridgeRequest("request-double", "grants.request", {
@@ -286,6 +321,7 @@ async function bridgeRequest(id, method, params, clientId = "test-client") {
   const stateAfterStorageFailure = await runtimeListener({ type: "ui.state" });
   assert.strictEqual(stateAfterStorageFailure.rules.length, rulesBeforeFailure);
   assert(stateAfterStorageFailure.pending.some((request) => request.id === storageRequest.result.requestId));
+  assert.strictEqual((await requestStatus(storageRequest.result.requestId)).status, "pending");
   await runtimeListener({ type: "pending.deny", requestId: storageRequest.result.requestId });
 
   currentInfo = { documentToken: "concurrent-rules-document", url: "https://concurrent.example/", title: "Concurrent" };
@@ -309,6 +345,10 @@ async function bridgeRequest(id, method, params, clientId = "test-client") {
   assert.strictEqual(stateAfterConcurrentApproval.rulesRevision, 6);
   const generatedRules = stateAfterConcurrentApproval.rules.filter((rule) => rule.name === "Always allow concurrent.example");
   assert.strictEqual(generatedRules.length, 2);
+  const persistentStatus = await requestStatus(concurrentInteract.result.requestId);
+  assert.strictEqual(persistentStatus.status, "approved");
+  assert.strictEqual(persistentStatus.lifetime, "persistent");
+  assert(generatedRules.some((rule) => rule.id === persistentStatus.ruleId));
   for (const rule of generatedRules) {
     assert.strictEqual(rule.visual.type, "group");
     assert.strictEqual(rule.visual.operator, "and");
@@ -401,6 +441,7 @@ async function bridgeRequest(id, method, params, clientId = "test-client") {
   await assert.rejects(failedApproval, /rule storage unavailable/);
   failRulePersistence = false;
   assert(!(await runtimeListener({ type: "ui.state" })).pending.some((request) => request.id === invalidatedRollback.result.requestId));
+  assert.strictEqual((await requestStatus(invalidatedRollback.result.requestId)).status, "stale");
 
   currentInfo = { documentToken: "compatibility-document", url: "https://new.example/compatibility", title: "Compatibility" };
   const compatibilityGrant = await bridgeRequest("request-script-compatibility", "grants.request", {
