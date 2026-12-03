@@ -14,7 +14,7 @@ from . import __version__
 from .config import default_config_path
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
     from pathlib import Path
 
 LOG = logging.getLogger("ff_mcp.lifecycle")
@@ -49,7 +49,7 @@ def diagnostic_paths() -> dict[str, str | bool]:
 
 
 @contextmanager
-def host_diagnostics() -> Iterator[None]:
+def host_diagnostics() -> Generator[None]:
     """Record lifecycle failures; never attach payloads, locals, or exception text."""
     handler = None
     try:  # ruff: ignore[too-many-statements-in-try-clause] - optional logging setup

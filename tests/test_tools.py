@@ -1,16 +1,17 @@
 """Tests for the public ff-mcp tool surface."""
 
 from contextlib import asynccontextmanager
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
-import httpx
+import httpx2
 import pytest
 
 from ff_mcp.app import LocalOriginMiddleware, create_mcp
 from ff_mcp.bridge import BridgeError, NativeBridge
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable
 
     type ToolCall = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
     type BridgeRequest = Callable[[str, dict[str, Any], str], Awaitable[Any]]
@@ -56,10 +57,10 @@ async def test_all_tools_declare_complete_behavior_annotations() -> None:
         annotations = tool.annotations
         assert annotations is not None
         actual = (
-            annotations.readOnlyHint,
-            annotations.destructiveHint,
-            annotations.idempotentHint,
-            annotations.openWorldHint,
+            annotations.read_only_hint,
+            annotations.destructive_hint,
+            annotations.idempotent_hint,
+            annotations.open_world_hint,
         )
         assert all(isinstance(value, bool) for value in actual)
         assert actual == EXPECTED_ANNOTATIONS[tool.name]
@@ -79,10 +80,12 @@ async def test_http_sessions_have_distinct_grant_owners() -> None:
 
     bridge.request = request
     mcp = create_mcp(bridge)
-    transport = httpx.ASGITransport(app=LocalOriginMiddleware(mcp.streamable_http_app()))
+    transport = httpx2.ASGITransport(
+        app=LocalOriginMiddleware(mcp.streamable_http_app(json_response=True))
+    )
     async with (
         mcp.session_manager.run(),
-        httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client,
+        httpx2.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client,
     ):
         headers = {"accept": "application/json, text/event-stream"}
         sessions = []
@@ -120,12 +123,160 @@ async def test_http_sessions_have_distinct_grant_owners() -> None:
             )
             response.raise_for_status()
             assert not response.json()["result"].get("isError")
+        modern = await _sessionless_call(client, "browser_tabs", {})
+        assert not modern.get("isError")
+        # Firefox audit events can reveal the legacy owner's pseudonym to its caller.
+        legacy_signature = owners[0].removeprefix("session:")
+        forged_context = f"session:{sessions[0]}.{legacy_signature}"
+        owners_before = owners.copy()
+        rejected = await _sessionless_call(
+            client, "browser_grants", {"access_context": forged_context}
+        )
+        assert rejected["isError"]
+        assert "Invalid access_context" in rejected["content"][0]["text"]
+        assert owners == owners_before
         assert owners[0] != owners[1]
         assert owners[0] == owners[2]
+    assert owners[3] not in owners[:2]
+    assert sessions[0] not in owners[0]
+
+
+async def _sessionless_call(
+    client: httpx2.AsyncClient, name: str, arguments: dict[str, Any]
+) -> dict[str, Any]:
+    version = "2026-07-28"
+    response = await client.post(
+        "/mcp",
+        headers={
+            "accept": "application/json",
+            "mcp-protocol-version": version,
+            "mcp-method": "tools/call",
+            "mcp-name": name,
+        },
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": name,
+                "arguments": arguments,
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": version,
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {"name": "same-client", "version": "1"},
+                },
+            },
+        },
+    )
+    response.raise_for_status()
+    assert "mcp-session-id" not in response.headers
+    result = response.json()
+    assert "error" not in result, result
+    return result["result"]
+
+
+async def _request_access(call_tool: ToolCall) -> tuple[str, str]:
+    result = await call_tool(
+        "browser_request_access",
+        {
+            "tab_id": 1,
+            "capabilities": ["READ"],
+            "agent": "Agent",
+            "model": "Model",
+            "harness": "Harness",
+            "reason": "Read the selected tab",
+        },
+    )
+    data = result["structuredContent"]
+    return data["requestId"], data["access_context"]
+
+
+@pytest.mark.asyncio
+async def test_sessionless_grants_need_a_valid_access_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep distinct sessionless clients isolated from request through approved access."""
+    now = [100.0]
+    monkeypatch.setattr("ff_mcp.app.monotonic", lambda: now[0])
+    requests: dict[str, str] = {}
+    approved: set[str] = set()
+    seen: list[tuple[str, dict, str]] = []
+
+    async def request(  # ruff: ignore[unused-async] - bridge test double
+        method: str, params: dict, client_id: str
+    ) -> dict:
+        seen.append((method, params, client_id))
+        if method == "grants.request":
+            request_id = str(len(requests) + 1)
+            requests[request_id] = client_id
+            return {"status": "pending", "requestId": request_id}
+        if method == "grants.status":
+            if requests.get(params["requestId"]) != client_id:
+                return {"status": "unknown"}
+            return {"status": "approved" if client_id in approved else "pending"}
+        if client_id in approved:
+            return {"text": "approved page"}
+        message = "READ access is required for tab 1"
+        raise BridgeError(message)
+
+    async with _tool_session(request, sessionless=True) as call_tool:
+        request_id, first_context = await _request_access(call_tool)
+        _, second_context = await _request_access(call_tool)
+        approved.add(requests[request_id])
+        assert first_context != second_context
+
+        status = await call_tool(
+            "browser_access_status",
+            {"request_id": request_id, "access_context": second_context},
+        )
+        assert status["structuredContent"]["status"] == "unknown"
+        status = await call_tool(
+            "browser_access_status",
+            {"request_id": request_id, "access_context": first_context},
+        )
+        assert status["structuredContent"]["status"] == "approved"
+        snapshot = await call_tool(
+            "browser_snapshot", {"tab_id": 1, "access_context": first_context}
+        )
+        assert snapshot["structuredContent"]["text"] == "approved page"
+        unrelated = await call_tool("browser_snapshot", {"tab_id": 1})
+        assert unrelated["isError"]
+
+        before = len(seen)
+        for invalid in ("", first_context + "x"):
+            result = await call_tool("browser_snapshot", {"tab_id": 1, "access_context": invalid})
+            assert result["isError"]
+            assert "Invalid access_context" in result["content"][0]["text"]
+        now[0] += 8 * 60 * 60
+        expired = await call_tool(
+            "browser_snapshot", {"tab_id": 1, "access_context": first_context}
+        )
+        assert expired["isError"]
+        assert "Expired access_context" in expired["content"][0]["text"]
+        assert "without access_context" in expired["content"][0]["text"]
+        assert len(seen) == before
+    assert all("access_context" not in params for _, params, _ in seen)
+
+
+@pytest.mark.asyncio
+async def test_invalid_screenshot_result_is_explained() -> None:
+    """Keep the caller-visible error when Firefox returns malformed screenshot data."""
+
+    async def request(  # ruff: ignore[unused-async] - bridge test double
+        _method: str, _params: dict, _client_id: str
+    ) -> dict:
+        return {"dataUrl": ""}
+
+    async with _tool_session(request) as call_tool:
+        result = await call_tool("browser_screenshot", {"tab_id": 1})
+    assert result["isError"]
+    assert "Firefox returned an invalid screenshot" in result["content"][0]["text"]
 
 
 @asynccontextmanager
-async def _tool_session(request: BridgeRequest) -> AsyncIterator[ToolCall]:
+async def _tool_session(
+    request: BridgeRequest, *, sessionless: bool = False
+) -> AsyncGenerator[ToolCall]:
     """Open one MCP session whose bridge requests go to `request`.
 
     Yields:
@@ -135,12 +286,17 @@ async def _tool_session(request: BridgeRequest) -> AsyncIterator[ToolCall]:
     bridge = NativeBridge(lambda _: None)
     bridge.request = request
     mcp = create_mcp(bridge)
-    transport = httpx.ASGITransport(app=LocalOriginMiddleware(mcp.streamable_http_app()))
+    transport = httpx2.ASGITransport(
+        app=LocalOriginMiddleware(mcp.streamable_http_app(json_response=True))
+    )
     headers = {"accept": "application/json, text/event-stream"}
     async with (
         mcp.session_manager.run(),
-        httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client,
+        httpx2.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client,
     ):
+        if sessionless:
+            yield partial(_sessionless_call, client)
+            return
         response = await client.post(
             "/mcp",
             headers=headers,

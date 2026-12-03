@@ -3,25 +3,28 @@
 from __future__ import annotations
 
 import base64
+import hmac
 from collections.abc import Awaitable, Callable
-from contextlib import AbstractAsyncContextManager
-from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
+from secrets import token_bytes
+from time import monotonic
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NotRequired, TypedDict
 from uuid import uuid4
-from weakref import WeakKeyDictionary
 
-from mcp.server.fastmcp import Context, FastMCP, Image
-from mcp.server.fastmcp.server import Settings
+from mcp.server.mcpserver import Context, Image, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
 from .bridge import BridgeError
 
 if TYPE_CHECKING:
-    from mcp.server.session import ServerSession
-
     from .bridge import NativeBridge
 
 
-_SESSION_IDS: WeakKeyDictionary[ServerSession, str] = WeakKeyDictionary()
+_SESSIONLESS_PROTOCOL = "2026-07-28"
+_ACCESS_CONTEXT_SECONDS = 8 * 60 * 60
+_ACCESS_CONTEXT_MAX_LENGTH = 128
+_PRIVATE_BRIDGE_METHODS = frozenset({"grants.status", "grants.list", "grants.revoke", "audit.list"})
 _NEW_ADDON_METHODS = frozenset(
     {
         "grants.status",
@@ -32,6 +35,62 @@ _NEW_ADDON_METHODS = frozenset(
         "page.scopedWait",
     }
 )
+
+type AccessContext = Annotated[
+    str | None,
+    Field(description="Private access_context from browser_request_access for sessionless MCP."),
+]
+
+
+class _AccessContexts:
+    """Issue expiring, host-local ownership credentials for sessionless tool calls."""
+
+    def __init__(self) -> None:
+        self._key = token_bytes(32)
+
+    def issue(self) -> str:
+        expires = int(monotonic()) + _ACCESS_CONTEXT_SECONDS
+        payload = f"{expires}.{uuid4().hex}"
+        signature = self._sign(f"context:{payload}").decode("ascii")
+        return f"{payload}.{signature}"
+
+    def owner(self, credential: str) -> str:
+        payload, _, signature = credential.rpartition(".")
+        if (
+            len(credential) > _ACCESS_CONTEXT_MAX_LENGTH
+            or not credential.isascii()
+            or not hmac.compare_digest(self._sign(f"context:{payload}"), signature.encode())
+        ):
+            message = "Invalid access_context. Call browser_request_access without access_context."
+            raise ToolError(message)
+        expires, _, owner = payload.partition(".")
+        if int(expires) <= int(monotonic()):
+            message = "Expired access_context. Call browser_request_access without access_context."
+            raise ToolError(message)
+        return f"sessionless:{owner}"
+
+    def for_call(self, ctx: Context, method: str, access_context: AccessContext) -> str:
+        if _sessionless(ctx):
+            if access_context is not None:
+                return self.owner(access_context)
+            if method in _PRIVATE_BRIDGE_METHODS:
+                message = "Pass the private access_context returned by browser_request_access."
+                raise ToolError(message)
+            # A context-free request can use persistent rules and never inherits a temporary grant.
+            return f"request:{uuid4().hex}"
+        if access_context is not None:
+            message = "Omit access_context when using an MCP transport session."
+            raise ToolError(message)
+        # The SDK validates this HTTP session ID before calling a legacy tool.
+        session_id = (ctx.headers or {}).get("mcp-session-id")
+        if session_id is None:
+            message = "The MCP client must retain its HTTP session ID."
+            raise ToolError(message)
+        # The Firefox bridge receives a pseudonym, not the transport credential.
+        return f"session:{self._sign(f'session:{session_id}').decode('ascii')}"
+
+    def _sign(self, payload: str) -> bytes:
+        return hmac.digest(self._key, payload.encode(), "sha256").hex().encode("ascii")
 
 
 class ClickAction(TypedDict):
@@ -76,33 +135,19 @@ def _scope(scope: str | None) -> dict[str, str]:
     return {} if scope is None else {"scope": scope}
 
 
-def _client_id(ctx: Context) -> str:
-    # Bind grants to the server session, never client-supplied metadata.
-    session = ctx.session
-    if session not in _SESSION_IDS:
-        _SESSION_IDS[session] = str(uuid4())
-    return _SESSION_IDS[session]
+def _sessionless(ctx: Context) -> bool:
+    return ctx.protocol_version is not None and ctx.protocol_version >= _SESSIONLESS_PROTOCOL
 
 
-def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structure]
+def create_mcp(bridge: NativeBridge) -> MCPServer:  # ruff: ignore[complex-structure]
     """Create the MCP server and register its Firefox tools.
 
     Returns:
         The configured MCP server.
 
     """
-    # mcp 1.29 leaves this generic forward reference unresolved on Python 3.14.
-    if not Settings.__pydantic_complete__:
-        Settings.model_rebuild(
-            _types_namespace={
-                "AbstractAsyncContextManager": AbstractAsyncContextManager,
-                "Any": Any,
-                "Callable": Callable,
-                "FastMCP": FastMCP,
-                "LifespanResultT": Any,
-            }
-        )
-    mcp = FastMCP(
+    contexts = _AccessContexts()
+    mcp = MCPServer(
         "ff-mcp",
         instructions=(
             "Controls the user's existing Firefox only after Firefox-side capability checks. "
@@ -113,27 +158,30 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
             "browser_actions and browser_navigate accept wait_for and scope to act, wait and "
             "snapshot in one call; scope limits a snapshot to one element. "
             "Use browser_access_status to check a pending access request. "
+            "If browser_request_access returns access_context, keep it private and pass it to "
+            "subsequent ff-mcp tools that use the same Firefox access. "
             "Inspect results before choosing subsequent actions."
         ),
-        json_response=True,
-        stateless_http=False,
     )
 
     # MCP tool payloads are intentionally dynamic JSON values at this boundary.
     # The host and the add-on update independently. Newer options use bridge methods that an
     # older add-on does not know, so it rejects them before it reads or changes a page.
-    async def call(ctx: Context, method: str, params: dict[str, Any]) -> Any:  # ruff: ignore[any-type]
+    async def call(
+        ctx: Context, method: str, params: dict[str, Any], access_context: AccessContext = None
+    ) -> Any:  # ruff: ignore[any-type] - native bridge results are dynamic JSON
+        owner = contexts.for_call(ctx, method, access_context)
         try:
-            return await bridge.request(method, params, _client_id(ctx))
+            return await bridge.request(method, params, owner)
         except BridgeError as error:
-            if method not in _NEW_ADDON_METHODS or str(error) != f"Unknown bridge method: {method}":
-                raise
-            message = (
-                "The installed ff-mcp Firefox add-on is older than this host and does not support "
-                "this call. No page operation was done. Update the add-on, or use the tool "
-                "without its newer options."
-            )
-            raise BridgeError(message) from error
+            message = str(error)
+            if method in _NEW_ADDON_METHODS and message == f"Unknown bridge method: {method}":
+                message = (
+                    "The installed ff-mcp Firefox add-on is older than this host and cannot "
+                    "handle this call. No page operation was done. Update the add-on or use "
+                    "the tool without its newer options."
+                )
+            raise ToolError(message) from error
 
     @mcp.tool(
         description=(
@@ -154,7 +202,8 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
         description=(
             "Ask Firefox for revocable capabilities on one tab. Supply your agent name, model, "
             "harness (1-128 characters each) and task reason (1-500 characters). "
-            "Persistent approvals apply to all sessions."
+            "Persistent approvals apply to all sessions. Sessionless callers receive a private "
+            "access_context on their first request. Reuse it for status checks and page access."
         ),
         annotations=ToolAnnotations(
             readOnlyHint=False,
@@ -173,8 +222,10 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
         harness: str,
         reason: str,
         lifetime: str = "tab_session",
+        access_context: AccessContext = None,
     ) -> dict[str, Any]:
-        return await call(
+        new_context = contexts.issue() if _sessionless(ctx) and access_context is None else None
+        result = await call(
             ctx,
             "grants.request",
             {
@@ -186,15 +237,17 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
                 "model": model,
                 "harness": harness,
             },
+            new_context if new_context is not None else access_context,
         )
+        return {**result, "access_context": new_context} if new_context is not None else result
 
     @mcp.tool(
         description=(
-            "Look up one access request of this session by the requestId that "
-            "browser_request_access returned. Status: pending, approved (with lifetime and "
-            "grantId or ruleId), denied, stale (the tab closed or its document changed before "
-            "a decision; request again), or unknown (not a request of this session, or no "
-            "longer recorded). An approved grant can since be used up or revoked."
+            "Look up one access request of the current session or access context by the "
+            "requestId from browser_request_access. Status: pending, approved (with lifetime "
+            "and grantId or ruleId), denied, stale (the tab closed or its document changed "
+            "before a decision), or unknown (different owner or no longer recorded). "
+            "An approved grant can since be used up or revoked."
         ),
         annotations=ToolAnnotations(
             readOnlyHint=True,
@@ -203,8 +256,10 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
             openWorldHint=False,
         ),
     )
-    async def browser_access_status(request_id: str, ctx: Context) -> dict[str, Any]:
-        return await call(ctx, "grants.status", {"requestId": request_id})
+    async def browser_access_status(
+        request_id: str, ctx: Context, *, access_context: AccessContext = None
+    ) -> dict[str, Any]:
+        return await call(ctx, "grants.status", {"requestId": request_id}, access_context)
 
     @mcp.tool(
         description="List active and pending Firefox access grants for this client.",
@@ -215,8 +270,10 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
             openWorldHint=False,
         ),
     )
-    async def browser_grants(ctx: Context) -> dict[str, Any]:
-        return await call(ctx, "grants.list", {})
+    async def browser_grants(
+        ctx: Context, *, access_context: AccessContext = None
+    ) -> dict[str, Any]:
+        return await call(ctx, "grants.list", {}, access_context)
 
     @mcp.tool(
         description="Immediately revoke a Firefox tab grant.",
@@ -227,8 +284,10 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
             openWorldHint=False,
         ),
     )
-    async def browser_revoke(grant_id: str, ctx: Context) -> dict[str, Any]:
-        return await call(ctx, "grants.revoke", {"grantId": grant_id})
+    async def browser_revoke(
+        grant_id: str, ctx: Context, *, access_context: AccessContext = None
+    ) -> dict[str, Any]:
+        return await call(ctx, "grants.revoke", {"grantId": grant_id}, access_context)
 
     @mcp.tool(
         description=(
@@ -258,6 +317,7 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
         wait_for: WaitCondition | None = None,
         timeout_ms: int = 10_000,
         scope: str | None = None,
+        access_context: AccessContext = None,
     ) -> dict[str, Any]:
         return await call(
             ctx,
@@ -270,6 +330,7 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
                 **({"waitFor": wait_for, "timeoutMs": timeout_ms} if wait_for is not None else {}),
                 **_scope(scope),
             },
+            access_context,
         )
 
     @mcp.tool(
@@ -285,12 +346,14 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
             readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True
         ),
     )
-    async def browser_wait(
+    async def browser_wait(  # ruff: ignore[too-many-arguments] - wait and scope options
         tab_id: int,
         ctx: Context,
         wait_for: WaitCondition | None = None,
         timeout_ms: int = 10_000,
         scope: str | None = None,
+        *,
+        access_context: AccessContext = None,
     ) -> dict[str, Any]:
         return await call(
             ctx,
@@ -301,6 +364,7 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
                 "timeoutMs": timeout_ms,
                 **_scope(scope),
             },
+            access_context,
         )
 
     @mcp.tool(
@@ -313,10 +377,18 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
         ),
     )
     async def browser_query(
-        tab_id: int, selector: str, ctx: Context, limit: int = 50
+        tab_id: int,
+        selector: str,
+        ctx: Context,
+        limit: int = 50,
+        *,
+        access_context: AccessContext = None,
     ) -> dict[str, Any]:
         return await call(
-            ctx, "page.query", {"tabId": tab_id, "selector": selector, "limit": limit}
+            ctx,
+            "page.query",
+            {"tabId": tab_id, "selector": selector, "limit": limit},
+            access_context,
         )
 
     @mcp.tool(
@@ -328,11 +400,14 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
             openWorldHint=True,
         ),
     )
-    async def browser_click(tab_id: int, selector: str, ctx: Context) -> dict[str, Any]:
+    async def browser_click(
+        tab_id: int, selector: str, ctx: Context, *, access_context: AccessContext = None
+    ) -> dict[str, Any]:
         return await call(
             ctx,
             "page.interact",
             {"tabId": tab_id, "action": {"kind": "click", "selector": selector}},
+            access_context,
         )
 
     @mcp.tool(
@@ -344,13 +419,14 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
             openWorldHint=True,
         ),
     )
-    async def browser_type(
+    async def browser_type(  # ruff: ignore[too-many-arguments] - form input and access context
         tab_id: int,
         selector: str,
         text: str,
         ctx: Context,
         *,
         clear: bool = True,
+        access_context: AccessContext = None,
     ) -> dict[str, Any]:
         return await call(
             ctx,
@@ -359,6 +435,7 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
                 "tabId": tab_id,
                 "action": {"kind": "type", "selector": selector, "text": text, "clear": clear},
             },
+            access_context,
         )
 
     @mcp.tool(
@@ -370,12 +447,14 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
             openWorldHint=True,
         ),
     )
-    async def browser_scroll(
+    async def browser_scroll(  # ruff: ignore[too-many-arguments] - scroll position and access context
         tab_id: int,
         ctx: Context,
         x: int = 0,
         y: int = 0,
         selector: str | None = None,
+        *,
+        access_context: AccessContext = None,
     ) -> dict[str, Any]:
         return await call(
             ctx,
@@ -384,6 +463,7 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
                 "tabId": tab_id,
                 "action": {"kind": "scroll", "selector": selector, "x": x, "y": y},
             },
+            access_context,
         )
 
     @mcp.tool(
@@ -409,9 +489,12 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
         wait_for: WaitCondition | None = None,
         timeout_ms: int = 10_000,
         scope: str | None = None,
+        access_context: AccessContext = None,
     ) -> dict[str, Any]:
         if wait_for is None and scope is None:
-            return await call(ctx, "page.actions", {"tabId": tab_id, "actions": actions})
+            return await call(
+                ctx, "page.actions", {"tabId": tab_id, "actions": actions}, access_context
+            )
         return await call(
             ctx,
             "page.actionsThenWait",
@@ -422,6 +505,7 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
                 "timeoutMs": timeout_ms,
                 **_scope(scope),
             },
+            access_context,
         )
 
     @mcp.tool(
@@ -442,10 +526,18 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
         ),
     )
     async def browser_replace_text(
-        tab_id: int, selector: str, text: str, ctx: Context
+        tab_id: int,
+        selector: str,
+        text: str,
+        ctx: Context,
+        *,
+        access_context: AccessContext = None,
     ) -> dict[str, Any]:
         return await call(
-            ctx, "page.replaceText", {"tabId": tab_id, "selector": selector, "text": text}
+            ctx,
+            "page.replaceText",
+            {"tabId": tab_id, "selector": selector, "text": text},
+            access_context,
         )
 
     @mcp.tool(
@@ -475,15 +567,19 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
         timeout_ms: int = 10_000,
         wait_for: WaitCondition | None = None,
         scope: str | None = None,
+        access_context: AccessContext = None,
     ) -> dict[str, Any]:
         params = {"tabId": tab_id, "url": url, "waitUntil": wait_until, "timeoutMs": timeout_ms}
         if wait_for is None and scope is None:
-            return await call(ctx, "page.navigate", params)
+            return await call(ctx, "page.navigate", params, access_context)
         if wait_until == "none":
             message = "wait_for and scope require wait_until=ready"
-            raise ValueError(message)
+            raise ToolError(message)
         return await call(
-            ctx, "page.navigateThenWait", {**params, "waitFor": wait_for or {}, **_scope(scope)}
+            ctx,
+            "page.navigateThenWait",
+            {**params, "waitFor": wait_for or {}, **_scope(scope)},
+            access_context,
         )
 
     @mcp.tool(
@@ -500,16 +596,19 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
         ctx: Context,
         format: str = "png",  # ruff: ignore[builtin-argument-shadowing] - public MCP parameter name
         quality: int = 90,
+        *,
+        access_context: AccessContext = None,
     ) -> Image:
         result = await call(
             ctx,
             "page.screenshot",
             {"tabId": tab_id, "format": format, "quality": quality},
+            access_context,
         )
         data_url = result.get("dataUrl", "")
         if not isinstance(data_url, str) or "," not in data_url:
             message = "Firefox returned an invalid screenshot"
-            raise ValueError(message)
+            raise ToolError(message)
         header, encoded = data_url.split(",", 1)
         image_format = "jpeg" if "image/jpeg" in header else "png"
         return Image(data=base64.b64decode(encoded, validate=True), format=image_format)
@@ -531,15 +630,18 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
         code: str,
         ctx: Context,
         world: str = "MAIN",
+        *,
+        access_context: AccessContext = None,
     ) -> dict[str, Any]:
         return await call(
             ctx,
             "page.script",
             {"tabId": tab_id, "code": code, "world": world},
+            access_context,
         )
 
     @mcp.tool(
-        description="Read this session's recent authorization and operation audit events.",
+        description="Read recent audit events for the current session or access context.",
         annotations=ToolAnnotations(
             readOnlyHint=True,
             destructiveHint=False,
@@ -547,8 +649,10 @@ def create_mcp(bridge: NativeBridge) -> FastMCP:  # ruff: ignore[complex-structu
             openWorldHint=False,
         ),
     )
-    async def browser_audit(ctx: Context, limit: int = 100) -> dict[str, Any]:
-        return await call(ctx, "audit.list", {"limit": limit})
+    async def browser_audit(
+        ctx: Context, limit: int = 100, *, access_context: AccessContext = None
+    ) -> dict[str, Any]:
+        return await call(ctx, "audit.list", {"limit": limit}, access_context)
 
     return mcp
 

@@ -25,7 +25,7 @@ You need:
 - Firefox 150 or newer.
 - Python 3.14.
 - [`uv`](https://docs.astral.sh/uv/).
-- A local MCP client that supports stateful Streamable HTTP.
+- A local MCP client that supports Streamable HTTP.
 
 You must choose the Firefox profile that will contain the extension. Firefox will ask you to
 confirm the extension installation. ff-mcp will ask you to approve access to websites.
@@ -121,7 +121,7 @@ prompt if you want ff-mcp to connect.
 
 ## Connect your MCP client
 
-Run `ff-mcp connection` to get the local URL. No token is needed.
+Run `ff-mcp connection` to get the local URL. No setup token is needed.
 If you have an older client entry, remove its bearer-token header or environment setting.
 
 ### Codex CLI
@@ -161,7 +161,9 @@ Add a Streamable HTTP server to your client. Use this connection shape:
 }
 ```
 
-No shared token or connection approval is needed. Your client must retain its MCP session header.
+Stateful clients retain the MCP session header. With a sessionless client, keep the private
+`access_context` returned by `browser_request_access` in the agent's browser tool calls.
+Firefox still shows the access confirmation. No shared token or connection approval is needed.
 
 ## Test the connection
 

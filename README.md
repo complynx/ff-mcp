@@ -64,9 +64,10 @@ For extension development, open `about:debugging`. Select **This Firefox**. Sele
 
 ## Connect an MCP client
 
-Run `ff-mcp connection` for the local URL. No token or connection approval is needed.
-Remove bearer-token settings from older client entries. Each MCP instance uses a separate
-stateful HTTP session. Browser-origin HTTP requests are rejected.
+Run `ff-mcp connection` for the local URL. No setup token or connection approval is needed.
+Remove bearer-token settings from older client entries. The same loopback endpoint supports
+stateful MCP clients and clients using the sessionless protocol since `2026-07-28`.
+Browser-origin HTTP requests are rejected.
 
 See the [user setup guide](docs/user-setup.md#connect-your-mcp-client) for Codex, Claude Code, and
 generic MCP client examples.
@@ -75,9 +76,19 @@ generic MCP client examples.
 
 1. Call `browser_tabs` and select a tab ID.
 2. Call `browser_request_access` with capabilities, agent name, model, harness, and a brief task reason.
-3. Approve or reject the request in Firefox. `browser_access_status` reports the result.
+3. If the result includes `access_context`, keep it private and pass it to the tools that
+   use this access. Approve or reject the request in Firefox. `browser_access_status`
+   reports the result.
 4. Use the approved browser tool.
 5. Revoke the grant in Firefox or with `browser_revoke`.
+
+Stateful clients keep their MCP session header. Sessionless clients get `access_context`
+from their first `browser_request_access` call. Reuse it for status checks, further requests,
+page access, grant listing, audit and revocation. It expires after eight hours or when the
+native host restarts. If it expires, call `browser_request_access` without `access_context`
+to start a new context. You can revoke any remaining grants from the expired context in
+Firefox. The context identifies the grant owner and Firefox still decides which capabilities
+are allowed. Persistent rules also work on sessionless requests without a context.
 
 `READ` access is enabled by default for these local addresses:
 
@@ -98,10 +109,10 @@ that ID instead of repeating the request. The `status` is one of these values:
   persistent approval. The grant can since be used up or revoked; `browser_grants` lists active grants.
 - `denied`: the user rejected the request.
 - `stale`: the tab closed or its document changed before a decision. Send a new request.
-- `unknown`: the ID is not a request of this MCP session, or Firefox no longer records it.
+- `unknown`: the request belongs to a different owner or Firefox no longer records it.
 
-Only the session that made a request can read its status. Firefox keeps the newest 200 results in
-memory until the server stops.
+Only the session or access context that made a request can read its status. Firefox keeps
+the newest 200 results in memory until the server stops.
 
 ### Tab containers
 
@@ -330,7 +341,8 @@ Unlisted signing does not add the extension to AMO search results.
 - Approved page data and browser activity go to the local native host and MCP client.
 - Firefox blocks content scripts on restricted pages such as `about:` pages and the add-ons store.
 - A tab-session grant stays active after navigation in that tab. A document grant does not.
-- Temporary grants are bound to one MCP session. A reconnect with a new session needs new grants.
+- Temporary grants are bound to one MCP session or sessionless access context. A new session or
+  access context needs its own grants.
 - Persistent rules (including default localhost READ) apply to every session and local client.
 - Agent/model/harness labels are supplied by the client, not verified identities.
 - Local clients can list tab metadata without approval. Approvals gate page operations.

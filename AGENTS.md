@@ -8,7 +8,8 @@ User guide: [docs/user-setup.md](docs/user-setup.md).
 - Need explicit user profile choice. Never guess profile.
 - Ask before system-software install, GUI launch, shell-startup edit, or client-config edit outside repo.
 - Firefox confirmation stays. Never sideload into profile or auto-grant capability.
-- Never bind MCP outside loopback. Tab grants belong to MCP sessions; persistent rules apply to all sessions.
+- Never bind MCP outside loopback. Tab grants belong to one MCP session or access context.
+  Persistent rules apply to all clients.
 - Do not run `ff-mcp serve`. Firefox starts native host.
 
 ## Setup
