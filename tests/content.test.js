@@ -182,6 +182,130 @@ assert.strictEqual(await condition({ url: "https://other.test/" }), false);
 document.readyState = "loading";
 assert.strictEqual(await condition({}), false);
 
+// Scoped snapshots read one subtree and list more ARIA widgets; page-wide snapshots do not change.
+document.readyState = "complete";
+globalThis.getComputedStyle = () => ({ visibility: "visible" });
+const menuItem = { ...button, tagName: "DIV", innerText: "Duplicate", getAttribute: (key) => key === "role" ? "menuitem" : null };
+const pageSelectors = [];
+const menu = {
+  ...button, tagName: "UL", innerText: "Duplicate Remove", isConnected: true,
+  matches: () => false,
+  querySelectorAll: (selector) => selector.includes("[role=menuitem]") ? [menuItem] : [],
+};
+document.querySelectorAll = (selector) => { pageSelectors.push(selector); return []; };
+document.querySelector = (selector) => selector === "[role=menu]" ? menu : null;
+const scoped = await messageListener({ type: "page.snapshot", params: { scope: "[role=menu]" } });
+assert.strictEqual(scoped.text, "Duplicate Remove");
+assert.strictEqual(scoped.scope.tag, "ul");
+assert.deepStrictEqual(scoped.elements.map((element) => [element.name, element.role]), [["Duplicate", "menuitem"]]);
+const byReference = await messageListener({ type: "page.snapshot", params: { scope: scoped.scope.ref } });
+assert.strictEqual(byReference.elements[0].ref, scoped.elements[0].ref);
+assert.deepStrictEqual(pageSelectors, []);
+const unscoped = await messageListener({ type: "page.snapshot", params: {} });
+assert.strictEqual(unscoped.scope, undefined);
+assert(pageSelectors.length > 0 && pageSelectors.every((selector) => !selector.includes("menuitem")));
+assert.throws(() => messageListener({ type: "page.snapshot", params: { scope: "#missing" } }), /No element matches/);
+const scopedWait = (scope) => messageListener({ type: "page.wait", condition: {}, params: { scope } });
+assert.strictEqual((await scopedWait("#missing")).matched, false);
+assert.strictEqual((await scopedWait("[role=menu]")).snapshot.scope.tag, "ul");
+
+// A form can have associated controls elsewhere in the document.
+const inside = { ...button, innerText: "Save" };
+const outside = { ...button, innerText: "Outside" };
+const scopedForm = {
+  ...menu, tagName: "FORM", elements: [outside, inside], action: "/save", method: "post",
+  matches: (selector) => selector === "form",
+  contains: (element) => element === inside,
+  querySelectorAll: (selector) => selector.includes("button") ? [inside] : [],
+};
+document.querySelector = (selector) => selector === "#settings" ? scopedForm : null;
+const fullScope = await messageListener({ type: "page.snapshot", params: { scope: "#settings", compact: false } });
+assert.deepStrictEqual(fullScope.forms.map((form) => form.fields.map((field) => field.text)), [["Save"]]);
+assert.strictEqual(fullScope.forms[0].fields[0].ref, fullScope.elements[0].ref);
+
+// A combined operation checks later selectors before it acts and takes no snapshot with the batch.
+document.createDocumentFragment = () => ({
+  querySelector(selector) { if (selector.includes("=Save")) throw new SyntaxError("invalid selector"); },
+});
+document.querySelector = () => button;
+button.disabled = false;
+const clicksBefore = clicks;
+const batchMessage = {
+  type: "page.actions", snapshot: false, expectedDocumentToken: "document-token", expectedUrl: location.href,
+  actions: [{ kind: "click", selector: "button" }],
+};
+await assert.rejects(
+  () => messageListener({ ...batchMessage, checkSelectors: ["@stale-reference", "text=Save"] }),
+  /Invalid CSS selector: text=Save/,
+);
+assert.strictEqual(clicks, clicksBefore);
+const actedOnly = await messageListener({ ...batchMessage, checkSelectors: ["[role=dialog]"] });
+assert.deepStrictEqual(actedOnly, { documentToken: "document-token", results: [{ performed: "click" }], completed: 1, error: undefined });
+
+// Text replacement selects only the editor, inserts through the browser and reports no page text.
+const commands = [];
+let selected;
+let applyInput = (text) => { editor.innerText = editor.textContent = text; };
+const editor = {
+  isContentEditable: true, isConnected: true, parentElement: null,
+  innerText: "old query\n", textContent: "old query\n",
+  focus() { document.activeElement = editor; },
+  contains: (node) => node === editor,
+};
+document.createRange = () => ({ selectNodeContents(node) { this.node = node; } });
+globalThis.getSelection = () => ({
+  get rangeCount() { return selected ? 1 : 0; },
+  get anchorNode() { return selected; },
+  get focusNode() { return selected; },
+  removeAllRanges() { selected = undefined; },
+  addRange(range) { selected = range.node; },
+});
+document.execCommand = (command, _ui, text) => { commands.push(command); applyInput(text); return true; };
+document.querySelector = (selector) => ({ ".cm-content": editor, ".cm-editor": wrapper, ".cm-line": line })[selector] || null;
+const wrapper = { isContentEditable: false, isConnected: true, querySelectorAll: () => [editor, line] };
+const line = { isContentEditable: true, isConnected: true, parentElement: editor };
+const replace = (selector, text) => messageListener({
+  type: "page.replaceText", selector, text, expectedDocumentToken: "document-token", expectedUrl: location.href,
+});
+assert.deepStrictEqual(
+  await replace(".cm-content", "sum(\n\n  up{job=\"api\"})\r\n"),
+  { documentToken: "document-token", performed: "replace_text", status: "verified" },
+);
+assert.strictEqual(selected, editor);
+assert.strictEqual((await replace(".cm-editor", "sum(up)")).status, "verified");
+applyInput = () => { editor.innerText = editor.textContent = ""; };
+assert.strictEqual((await replace(".cm-content", "")).status, "verified");
+assert.deepStrictEqual(commands, ["insertText", "insertText", "delete"]);
+editor.innerText = editor.textContent = "kept";
+applyInput = () => {};
+const unchanged = await replace(".cm-content", "ignored");
+assert.strictEqual(unchanged.status, "unchanged");
+applyInput = (text) => { editor.innerText = editor.textContent = `${text})`; };
+const inconclusive = await replace(".cm-content", "rate(up[5m]");
+assert.strictEqual(inconclusive.status, "inconclusive");
+assert.match(inconclusive.message, /scoped snapshot or a screenshot/);
+assert(!JSON.stringify([unchanged, inconclusive]).includes("kept"));
+applyInput = (text) => {
+  editor.innerText = text;
+  editor.textContent = `${text}hidden stale text`;
+};
+assert.strictEqual((await replace(".cm-content", "sum(up)")).status, "inconclusive");
+// No text changes when the target is a part of an editor, is not an editor, or cannot take focus.
+const commandCount = commands.length;
+await assert.rejects(() => replace(".cm-line", "x"), /part of an editor/);
+wrapper.querySelectorAll = () => [];
+await assert.rejects(() => replace(".cm-editor", "x"), /not a contenteditable editor/);
+const originalUrl = location.href;
+editor.focus = () => {
+  document.activeElement = editor;
+  location.href = "https://example.test/other";
+};
+await assert.rejects(() => replace(".cm-content", "x"), /could not be selected/);
+location.href = originalUrl;
+editor.focus = () => { document.activeElement = button; };
+await assert.rejects(() => replace(".cm-content", "x"), /did not take focus; no text was changed/);
+assert.strictEqual(commands.length, commandCount);
+
 console.log("content tests passed");
 })().catch((error) => {
   console.error(error);

@@ -14,12 +14,15 @@ read a page, interact with a page, run a script, or take a screenshot.
 
 ## Features
 
-- List tab metadata.
+- List tab metadata, including the container of each tab.
 - Request `READ`, `INTERACT`, `SCRIPT`, or `SCREENSHOT` access for one tab.
+- Look up the result of an access request by its request ID.
 - Grant access once, for one document, for one tab session, or for a host until you remove the rule.
 - Read bounded snapshots with stable document-scoped element references and CSS query results.
 - Batch up to 20 known actions and return a snapshot in one tool call.
+- Optionally act or navigate, wait for a UI condition, and snapshot one element in one tool call.
 - Click, type, scroll, and navigate with structured operations.
+- Replace the text of a contenteditable editor without `SCRIPT` access.
 - Run JavaScript only after a separate `SCRIPT` grant.
 - Build persistent rules with a visual editor.
 - Audit access decisions and sensitive operations in Firefox.
@@ -72,7 +75,7 @@ generic MCP client examples.
 
 1. Call `browser_tabs` and select a tab ID.
 2. Call `browser_request_access` with capabilities, agent name, model, harness, and a brief task reason.
-3. Approve or reject the request in Firefox.
+3. Approve or reject the request in Firefox. `browser_access_status` reports the result.
 4. Use the approved browser tool.
 5. Revoke the grant in Firefox or with `browser_revoke`.
 
@@ -84,6 +87,27 @@ generic MCP client examples.
 - `::1`
 
 This default does not grant `INTERACT`, `SCRIPT`, or `SCREENSHOT` access.
+
+### Check an access request
+
+A pending `browser_request_access` result contains a `requestId`. Call `browser_access_status` with
+that ID instead of repeating the request. The `status` is one of these values:
+
+- `pending`: the user did not decide yet.
+- `approved`: the result contains the selected `lifetime` and a `grantId`, or a `ruleId` for a
+  persistent approval. The grant can since be used up or revoked; `browser_grants` lists active grants.
+- `denied`: the user rejected the request.
+- `stale`: the tab closed or its document changed before a decision. Send a new request.
+- `unknown`: the ID is not a request of this MCP session, or Firefox no longer records it.
+
+Only the session that made a request can read its status. Firefox keeps the newest 200 results in
+memory until the server stops.
+
+### Tab containers
+
+`browser_tabs` returns `cookieStoreId` and `incognito` for each tab. `cookieStoreId` is
+`firefox-default`, `firefox-private`, or `firefox-container-N` for a container tab. The add-on does not
+request the permission that reads container names, so only this identifier is available.
 
 ## Efficient browser use
 
@@ -103,10 +127,85 @@ beyond that limit. Use `browser_snapshot(compact=false)` for full attributes, fo
 the separate links list; `include_links` controls that list only in full mode. Input values are not
 included in either mode.
 
+Set `scope` to a CSS selector or a current-document `@ref` to limit a snapshot to one element, for
+example a dialog, a menu, or a panel. `browser_snapshot`, `browser_wait`, `browser_actions`, and
+`browser_navigate` accept it. A scoped snapshot contains the text, headings, and controls of that
+element, and a `scope` entry with its reference. Accessible names can use labels outside the
+scope. It also lists ARIA widgets that page-wide
+snapshots omit: menu items, options, tabs, checkboxes, radios, switches, comboboxes, text boxes,
+and tree items. Page-wide snapshots do not change. A scoped wait is ready only when the scope
+element exists. A scoped snapshot without a wait fails when no element matches.
+
 Use `browser_actions` for a known sequence such as filling several fields. It requires READ and
 INTERACT, executes at most 20 click/type/scroll actions in order, and returns a snapshot. It stops on
 failure and reports `completed`; inspect that result before retrying. A page navigation or transport
 failure can interrupt the response after actions have run. Async UI updates can need another snapshot.
+
+### Act, wait, and snapshot in one call
+
+`browser_actions` and `browser_navigate` accept the optional `wait_for` and `scope` parameters. With
+one of them, the tool does these steps in one call:
+
+1. It checks the parameters and the access before it changes the page.
+2. It runs the actions or the navigation one time.
+3. It waits up to `timeout_ms` for the `wait_for` condition.
+4. It returns one snapshot, limited to `scope` when given.
+
+For example, open a menu and read only that menu:
+
+```json
+{
+  "tab_id": 22,
+  "actions": [{"kind": "click", "selector": "button[aria-label='Panel menu']"}],
+  "wait_for": {"selector": "[role=menu]"},
+  "scope": "[role=menu]"
+}
+```
+
+The result contains `wait.status` and, when the status is `ready`, `snapshot`:
+
+- `ready`: the condition matched.
+- `timeout`: the condition did not match in time.
+- `error`: the wait could not continue. `wait.message` gives the cause, for example that READ
+  access ended when the document changed.
+- `skipped`: an action failed, so the tool did not wait (`browser_actions` only).
+
+Completed actions and the navigation stay done in every case. The tool never repeats them. Inspect
+the tab before you send them again.
+
+`browser_actions` needs READ and INTERACT for the current document before it acts. For
+`browser_navigate`, READ must continue after navigation: use a tab-session grant or a persistent rule.
+The tool fails before it navigates when neither exists. A condition can match on the old document
+when an action starts a navigation later; use a condition that only the expected result satisfies.
+Use CSS selectors, not `@ref` values, for a condition or scope on a new document.
+
+Without `wait_for` and `scope`, both tools behave as before.
+
+### Replace text in an editor
+
+`browser_replace_text` replaces all text of one contenteditable editor, such as a CodeMirror query
+editor. It needs INTERACT only and runs no script. `selector` is the editable element (for
+CodeMirror 6, `.cm-content`) or a wrapper that contains exactly one editable element.
+
+The tool focuses the editor, selects only its content, and inserts the text through Firefox's own
+text insertion. The editor receives the same input events as for typing. Focus stays in the editor.
+The tool stops before it changes text when the element is not an editor, is only a part of an
+editor, or does not take focus.
+
+The result contains no page text. `status` tells what the editor shows afterwards:
+
+- `verified`: the editor's visible text matches the requested text, and its DOM contains no
+  additional text.
+- `unchanged`: the editor's DOM text stayed the same. Inspect the editor before retrying or saving.
+- `inconclusive`: the editor shows other text. Some editors render only the visible lines, reformat
+  text, or add completions. Inspect the editor with a scoped snapshot or a screenshot before a retry.
+
+Limits: the editor must be in the top document and outside a shadow root. Editors that keep their text
+in a hidden `textarea` are not contenteditable; use `browser_type` for a reachable `input` or
+`textarea`. An editor that applies a change only when it loses focus can need another page action.
+The check uses the editor's DOM text. An editor can report `inconclusive` after applying an edit,
+for example when it renders blank lines differently or shows only part of its document. This
+operation was probed with CodeMirror 6 in headless Firefox. It was not tested on a Grafana instance.
 
 ### Wait for page readiness
 
@@ -141,6 +240,22 @@ Timeouts default to 10 seconds and accept 1–20,000 milliseconds. Polling is bo
 wait for network-idle, or guarantee that all asynchronous work is finished. Use a condition that
 represents the next action's prerequisite. Batches remain synchronous; split a batch at an async
 boundary, wait for the condition, then continue.
+
+### One-use grants
+
+A persistent rule authorizes an operation first, then a reusable grant. A one-use grant is used up
+only when nothing else gives the capability. `browser_actions` selects its READ and INTERACT sources
+together before it acts. One one-use grant with both capabilities covers the batch and its snapshot.
+With `wait_for` or `scope`, the tool holds a one-use grant during the wait; other requests cannot use
+it. The batch uses up a one-use INTERACT grant. Only a returned snapshot uses up a one-use READ grant.
+
+### Host and add-on versions
+
+The native host and the signed add-on update separately. `scope`, `wait_for` on `browser_actions` and
+`browser_navigate`, `browser_replace_text`, and `browser_access_status` need an add-on that supports
+them. An older add-on rejects these calls before it reads or changes a page, and the tool tells you
+to update the add-on. Calls without these options work with older add-ons. `browser_tabs` omits the
+container fields with an older add-on.
 
 ## Policy rules
 
@@ -220,6 +335,7 @@ Unlisted signing does not add the extension to AMO search results.
 - Agent/model/harness labels are supplied by the client, not verified identities.
 - Local clients can list tab metadata without approval. Approvals gate page operations.
 - A click or input operation can cause page actions. Grant `INTERACT` access with care.
+  `browser_replace_text` replaces the complete text of an editor with `INTERACT` access alone.
 - `SCRIPT` gives full page control. A main-world script can read and change page-owned JavaScript
   state. Grant it only to clients and sites that you trust.
 
